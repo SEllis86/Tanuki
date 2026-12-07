@@ -8,21 +8,21 @@ mass list. It then compares the cells with embeddings, clusterings, a Bonsai tre
 donor-level volcano plots, and opens an interactive viewer in which every point can be traced back to its cell.
 
 It was built for iPSC-derived dopaminergic neurons, astrocytes and microglia from several donor lines (GBA
-project). This is **version 5** (October 2026), packaged as `src/tanuki`.
+project). This is **version 7** (November 2026), packaged as `src/tanuki`.
 
 ## Pipeline
 
 | Stage | Module | What it does |
 |---|---|---|
 | 1 | `stage1_preprocess`, `registration` | Registers the PRE scan (optical image before matrix) onto the POST scan (after MSI) by phase correlation plus a 6 x 6 tile similarity fit, with a pass/fail gate in micrometres: a folder whose fit is not credible is skipped, not cropped. Finds the ablated (fiducial) square and checks its size against the imzML header. Extracts every *m/z* of the mass list (+/- 10 ppm), TIC-normalises each pixel and maps the ion cube onto the square. Writes `PREMSI_stage1_ready.h5`, QC text files and audit images. Runs wells in parallel. |
-| 2 | `stage2_segmentation` | Cellpose-SAM on the three optical channels (brightfield inverted, membrane, nuclei), each contrast-stretched separately. Neuron fragments are joined only end to end, never side by side (directional merge). Bright ion-image blobs that no mask covers become extra masks (`mask_source = msi_rescue`). The optical layers are aligned to the MSI grid. Writes `PREMSI_seg.npy` and audit images. |
-| 3 | `stage3_features` | Per-cell morphology (area, perimeter, extent, eccentricity, axis lengths, solidity, skeleton metrics) and per-cell mean, sum and standard error for every *m/z*. Parquet per well. Runs in parallel. |
+| 2 | `stage2_segmentation` | Cellpose-SAM on the three optical channels (brightfield inverted, membrane, nuclei), each contrast-stretched separately. Neuron fragments are joined only end to end, never side by side (directional merge). Bright ion-image blobs that no mask covers become extra masks (`mask_source = msi_rescue`). A blob too large to be one cell (over 2000 px) is refused instead: the well gets a second Cellpose pass at a lower cell probability threshold, whose masks inside the refused region are added (`mask_source = cellpose_pass2`), and what stays unsegmented is reported per well. The optical layers are aligned to the MSI grid. Writes `PREMSI_seg.npy` and audit images. |
+| 3 | `stage3_features` | Per-cell morphology (area, perimeter, extent, eccentricity, axis lengths, solidity, skeleton metrics) and per-cell mean, sum and standard error for every *m/z*. An object larger than 20% of the well's image is never written out. Parquet per well. Runs in parallel. |
 | 4 | `stage4_concat` | Concatenates the per-well tables into run-level parquet / CSV files. |
-| 5 | `analysis`, `bonsai` | Area filter per cell type, zero-rate feature filter per cell type, sample labels (cell type, donor line, disease group, stimulation, slide, well) and optional batch correction (off by default). Embeddings: DensMAP (mass + morphology, mass only, morphology only), UMAP, t-SNE, PCA and NMF. Clusterings: k-means, Leiden and NMF. Also writes mean spectra per grouping, per-well QC tables and `cleaned_feature_matrix.csv`. Bonsai exports its input, optionally runs it, and plots the tree when a result exists. |
+| 5 | `analysis`, `bonsai` | Area filter per cell type and per mask source, zero-rate feature filter per cell type, sample labels (cell type, donor line, disease group, stimulation, slide, well) and optional batch correction (off by default). Embeddings on z-scored *m/z* intensities: DensMAP (mass + morphology, mass only, morphology only, and coloured by cell size), UMAP, t-SNE, PCA and NMF. Clusterings: k-means, Leiden and NMF. Also writes mean spectra per grouping, per-well QC tables and `cleaned_feature_matrix.csv`. Bonsai exports its input, optionally runs it, and plots the tree when a result exists. |
 | + | `volcano`, `export` | Donor-level volcano plots (stimulated vs unstimulated within each cell type; cell type vs cell type) and an analysis-friendly raw per-cell export (CSV + parquet). |
 | + | `dash_viewer` | Interactive Dash app. Colour the embeddings by any label, click a cell to see its optical crop, its mask, its ion image and its spectrum. |
 
-Stages 1 and 2 skip wells that are already done: stage 1 when a current-format `PREMSI_stage1_ready.h5` exists, stage 2 when the masks were made with the current merge rule. Stage 3 re-measures every well, and stages 4 and 5 always run. A well that fails in stage 1 or 3 is retried once in a single-worker "safe mode".
+Stages 1 and 2 skip wells that are already done: stage 1 when a current-format `PREMSI_stage1_ready.h5` exists, stage 2 when the masks were made with the current merge and rescue rule (a well whose rule changed is re-merged from its stored Cellpose masks, without running Cellpose again, so the first v7 run on v5 masks takes seconds per well plus a second pass where a rescue region is refused). Stage 3 re-measures every well, and stages 4 and 5 always run. A well that fails in stage 1 or 3 is retried once in a single-worker "safe mode".
 
 ## Installation
 
@@ -114,7 +114,7 @@ python -m tanuki.export "D:\data\GBA run"
 ## Outputs
 
 Per well: `PREMSI_stage1_ready.h5` (registered optical layers + ion cube), `PREMSI_seg.npy` (masks, merged and
-unmerged), `QC_registration_accuracy.txt`, `QC_square_size.txt`, `PREMSI_stage1_audit_registration_overlap.png`,
+unmerged, refused rescue regions and second-pass masks), `QC_registration_accuracy.txt`, `QC_square_size.txt`, `PREMSI_stage1_audit_registration_overlap.png`,
 `PREMSI_stage2_audit_segmentation.png`, and the stage 3 parquets.
 
 Per run (in the run folder):
@@ -122,8 +122,10 @@ Per run (in the run folder):
 | File / folder | |
 |---|---|
 | `<run>_concatenated_mask_id_averages.parquet` (+ sums, SEMs) | every measured cell, raw TIC-normalised intensities |
+| `<run>_rescue_refused_per_well.csv` | per well: rescue regions refused as too large, what the second Cellpose pass added, what stays unsegmented |
 | `cleaned_feature_matrix.csv` | the analysed cells: labels, morphology, every embedding coordinate and cluster |
 | DensMAP / UMAP / t-SNE / PCA / NMF `.html` + `.png` | embeddings coloured by group, cluster, slide, ... |
+| `densmap_by_cell_size_<tag>.html` / `.png` | the DensMAPs coloured by pixels per cell |
 | mean spectrum `.html` / `.csv` per grouping | with the distinctive peaks of each group |
 | `bonsai/` | Bonsai input, config and (if run) the tree + plots |
 | `volcano/` | PNG + HTML + CSV per comparison, `volcano_summary.csv` |
@@ -144,7 +146,7 @@ only.
 
 ```text
 src/tanuki/
-├── config.py               settings (v5 USER SETTINGS) + run-time overrides
+├── config.py               settings (v7 USER SETTINGS) + run-time overrides
 ├── main.py                 command line: stages 1-5, volcano/export, benchmarks, viewer
 ├── utils.py                shared helpers (labels from folder names, mass list, parquet I/O, colours)
 ├── registration.py         PRE -> POST phase-correlation registration
@@ -159,8 +161,8 @@ src/tanuki/
 └── dash_viewer.py          interactive viewer
 ```
 
-The package is `tanuki2026IPSC_phasecorr_reg_v5.py`, the single-file script, split into modules. Every function
-keeps its v5 code. The changes are:
+The package is `tanuki2026IPSC_phasecorr_reg_v7.py`, the single-file script, split into modules. Every function
+keeps its v7 code. The changes are:
 
 - **Settings.** Paths and Bonsai locations are no longer hard-coded. They default to `./data` and come from
   the command line or a settings file.
@@ -169,6 +171,8 @@ keeps its v5 code. The changes are:
   block. They are now the functions `analysis.run_post_concat_analysis()` and
   `dash_viewer.run_dash_interactive_viewer()`.
 - **Neutrophil auto-launch.** The unused `AUTO_LAUNCH_NEUTROPHIL` setting is gone.
+- **Batch correction.** `COMBAT_ENABLED` stays `False` by default (the v7 script was run with it on);
+  switch it on per run with `--set COMBAT_ENABLED=true`.
 
 The version history of the script is in [CHANGELOG.md](CHANGELOG.md).
 

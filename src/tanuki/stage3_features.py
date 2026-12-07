@@ -1,5 +1,5 @@
-"""Stage 3 - per-cell morphology and per-cell mean / sum / SEM intensities for every m/z. Runs in a
-process pool."""
+"""Stage 3 - per-cell morphology and per-cell mean / sum / SEM intensities for every m/z. Objects larger than
+MAX_CELL_FRACTION_OF_FIELD of the image are not written out (v7). Runs in a process pool."""
 from __future__ import annotations
 
 import gc
@@ -16,8 +16,8 @@ import scipy.sparse
 from skimage.measure import regionprops
 from skimage.morphology import skeletonize
 
-from .config import (MASTER_DIR, MAX_WORKERS_STAGE3, MIN_CELL_AREA_PX, SEM_EFFECTIVE_N, STAGE3_SLAB_MASSES,
-    USE_MORPHOLOGY_FEATURES, WRITE_PIXEL_LONG_TABLE)
+from .config import (MASTER_DIR, MAX_CELL_FRACTION_OF_FIELD, MAX_WORKERS_STAGE3, MIN_CELL_AREA_PX,
+    SEM_EFFECTIVE_N, STAGE3_SLAB_MASSES, USE_MORPHOLOGY_FEATURES, WRITE_PIXEL_LONG_TABLE)
 from .utils import min_area_for_folder, msi_upscale_area, mz_col_name, save_df_parquet
 
 
@@ -26,7 +26,10 @@ from .utils import min_area_for_folder, msi_upscale_area, mz_col_name, save_df_p
 # ============================================================
 
 def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cellpose, masses_of_interest,
-                                                min_area_px=MIN_CELL_AREA_PX, native_msi_shape=None):
+                                                min_area_px=MIN_CELL_AREA_PX, native_msi_shape=None,
+                                                max_fraction_of_field=None):
+    # v7: max_fraction_of_field = upper gate beside min_area_px (MAX_CELL_FRACTION_OF_FIELD);
+    # an object larger than that share of the image is not written out. None = no upper gate.
     # notes: Vectorized morphology to eliminate looping OpenCV calls per-cell.
     # notes: Added safety block to snap old masks to new array shapes, preventing bincount errors.
     # notes: Added edge detection to tag cells touching the boundaries of the image.
@@ -106,9 +109,14 @@ def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cel
     else:
         total_skel_per_cell = np.zeros(int(labels_img.max()) + 1, dtype=np.float64)
 
+    max_area_px = (float(max_fraction_of_field) * labels_img.size) if max_fraction_of_field else None
     for r in props:
         area = r.area
         if area < min_area_px: continue
+        if max_area_px is not None and area > max_area_px:
+            print(f"[S3] mask {int(unique_ids[r.label])}: {int(area)} px is {100 * area / labels_img.size:.0f}% "
+                  f"of the field (limit {max_fraction_of_field:.0%}); not written out.")
+            continue
         label_id = r.label
 
         if label_id >= len(total_skel_per_cell): continue
@@ -288,7 +296,8 @@ def stage3_worker(subdir: Path):
                 cubes_dict = {"raw": stage1["raw_cube"]}
                 df_shapes, results_dict = compute_morphology_and_multiple_intensities(
                     masks, cubes_dict, image_for_cellpose, masses_of_interest,
-                    min_area_px=min_area_for_folder(subdir.name), native_msi_shape=native_msi_shape
+                    min_area_px=min_area_for_folder(subdir.name), native_msi_shape=native_msi_shape,
+                    max_fraction_of_field=MAX_CELL_FRACTION_OF_FIELD
                 )
 
         # Per-well QC. n_segmented is the RAW Cellpose count straight off PREMSI_seg.npy,

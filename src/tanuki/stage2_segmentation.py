@@ -1,5 +1,6 @@
-"""Stage 2 - Cellpose-SAM segmentation (serial), directional neuron merge, MSI-guided rescue,
-alignment of the optical layers to the MSI grid, audit images."""
+"""Stage 2 - Cellpose-SAM segmentation (serial), directional neuron merge, MSI-guided rescue (blobs too
+large to be one cell are refused and get a second Cellpose pass, v7), alignment of the optical layers to
+the MSI grid, audit images."""
 from __future__ import annotations
 
 import io as ioio
@@ -11,18 +12,20 @@ import cv2
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 from PIL import Image
 from cellpose import models
 
 from .config import (CELLPOSE_BRIGHTFIELD_CHANNEL, CELLPOSE_CHANNEL_STRETCH_PERCENTILES,
     CELLPOSE_INPUT_CHANNELS, CELLPOSE_MSI_CHANNEL, CELLPOSE_MSI_CHANNEL_BLUR_MSI_PX,
-    CELLPOSE_TOPHAT_KERNEL_PX, MASTER_DIR, MERGE_LINEAR_MAX_WIDTH_GAIN, MERGE_LINEAR_MAX_WIDTH_PX,
-    MERGE_LINEAR_MIN_CONTACT_OF_WIDTH, MERGE_MAX_MERGED_AREA_PX, MERGE_MIN_CONTACT_FRAC, MERGE_RULE,
-    MERGE_TOUCHING_MASKS, MERGE_TOUCHING_MASKS_MAX_AREA_PX, MERGE_TOUCHING_MASKS_ONLY_KEYWORDS,
-    MERGE_TOUCHING_MASKS_SKIP_KEYWORDS, MSI_RESCUE_ENABLED, MSI_RESCUE_MAX_OVERLAP,
-    MSI_RESCUE_MIN_AREA_MSI_PX, MSI_RESCUE_OPEN_PX, RANDOM_SEED, STAGE1_FORMAT_VERSION,
-    STAGE2_AUDIT_BRIGHTFIELD_UNINVERTED, STAGE2_AUDIT_CHANNEL_COLORS, STAGE2_FORCE_RESEGMENT,
-    STAGE2_ONLY_FOLDERS, STAGE2_REDRAW_AUDIT, STAGE2_REMERGE_FROM_RAW,
+    CELLPOSE_TOPHAT_KERNEL_PX, MASTER_DIR, MAX_CELL_FRACTION_OF_FIELD, MERGE_LINEAR_MAX_WIDTH_GAIN,
+    MERGE_LINEAR_MAX_WIDTH_PX, MERGE_LINEAR_MIN_CONTACT_OF_WIDTH, MERGE_MAX_MERGED_AREA_PX,
+    MERGE_MIN_CONTACT_FRAC, MERGE_RULE, MERGE_TOUCHING_MASKS, MERGE_TOUCHING_MASKS_MAX_AREA_PX,
+    MERGE_TOUCHING_MASKS_ONLY_KEYWORDS, MERGE_TOUCHING_MASKS_SKIP_KEYWORDS, MSI_RESCUE_ENABLED,
+    MSI_RESCUE_MAX_AREA_PX, MSI_RESCUE_MAX_OVERLAP, MSI_RESCUE_MIN_AREA_MSI_PX, MSI_RESCUE_OPEN_PX,
+    RANDOM_SEED, RESCUE_SECOND_PASS_CELLPROB_SHIFT, RESCUE_SECOND_PASS_ENABLED, RESCUE_SECOND_PASS_MIN_INSIDE,
+    STAGE1_FORMAT_VERSION, STAGE2_AUDIT_BRIGHTFIELD_UNINVERTED, STAGE2_AUDIT_CHANNEL_COLORS,
+    STAGE2_FORCE_RESEGMENT, STAGE2_ONLY_FOLDERS, STAGE2_REDRAW_AUDIT, STAGE2_REMERGE_FROM_RAW,
     STAGE2_RESEGMENT_IF_MERGE_RULE_CHANGED, STAGE2_ROTATION_MODE, usable_cores)
 from .utils import msi_upscale_area, stage1_format_of, stage1_run_id_of
 
@@ -236,7 +239,7 @@ def merge_touching_masks(masks, max_area_px=None, min_contact_frac=None, return_
     return merged
 
 
-def msi_rescue_masks(masks, ion_image, min_area_px, max_overlap=0.30, open_px=3):
+def msi_rescue_masks(masks, ion_image, min_area_px, max_overlap=0.30, open_px=3, max_area_px=None):
     """
     v2: add a mask for every bright ion-image blob that Cellpose left (mostly) uncovered.
 
@@ -244,7 +247,11 @@ def msi_rescue_masks(masks, ion_image, min_area_px, max_overlap=0.30, open_px=3)
     of at least `min_area_px` upscaled pixels whose area is covered by existing masks by
     less than `max_overlap` contributes its UNCOVERED pixels as a new label. Blobs that
     are mostly covered are the normal delocalisation halo around a segmented cell and are
-    left alone. Returns (masks_int32, [new label ids]).
+    left alone.
+
+    v7: a blob whose uncovered part exceeds `max_area_px` is refused - the ion image cannot
+    tell one large cell from many touching ones - and numbered in a separate label image
+    instead. Returns (masks_int32, [new label ids], refused_uint16).
     """
     ion = np.asarray(ion_image)
     if ion.dtype != np.uint8:
@@ -261,6 +268,8 @@ def msi_rescue_masks(masks, ion_image, min_area_px, max_overlap=0.30, open_px=3)
     covered = out > 0
     next_id = int(out.max()) + 1
     added = []
+    refused = np.zeros(out.shape, dtype=np.uint16)
+    n_refused = 0
     for i in range(1, n):
         area = int(stats[i, cv2.CC_STAT_AREA])
         if area < min_area_px:
@@ -270,12 +279,17 @@ def msi_rescue_masks(masks, ion_image, min_area_px, max_overlap=0.30, open_px=3)
         if overlap > max_overlap:
             continue
         new_px = blob & ~covered
-        if np.count_nonzero(new_px) < min_area_px:
+        n_new = int(np.count_nonzero(new_px))
+        if n_new < min_area_px:
+            continue
+        if max_area_px is not None and n_new > max_area_px:
+            n_refused += 1
+            refused[new_px] = n_refused
             continue
         out[new_px] = next_id
         added.append(next_id)
         next_id += 1
-    return out, added
+    return out, added, refused
 
 
 def merge_applies_to_folder(folder_name) -> bool:
@@ -297,7 +311,11 @@ def stage2_merge_rule(folder_name) -> str:
     too - a change to the rescue settings used to refresh nothing.
     """
     rescue = (f";rescue={bool(MSI_RESCUE_ENABLED)}:{MSI_RESCUE_MIN_AREA_MSI_PX}:"
-              f"{MSI_RESCUE_MAX_OVERLAP}:{MSI_RESCUE_OPEN_PX}")
+              f"{MSI_RESCUE_MAX_OVERLAP}:{MSI_RESCUE_OPEN_PX}"
+              # v7: the rescue maximum and the second pass are part of the rule
+              f";rescue_max={MSI_RESCUE_MAX_AREA_PX}:{MAX_CELL_FRACTION_OF_FIELD}"
+              f";pass2={bool(RESCUE_SECOND_PASS_ENABLED)}:{RESCUE_SECOND_PASS_CELLPROB_SHIFT}:"
+              f"{RESCUE_SECOND_PASS_MIN_INSIDE}")
     if not merge_applies_to_folder(folder_name):
         return "merge=off" + rescue
     rule = (f"merge=on;rule={MERGE_RULE};max_area_px={MERGE_TOUCHING_MASKS_MAX_AREA_PX};"
@@ -323,27 +341,218 @@ def merge_masks_for_folder(masks, folder_name):
     return merged, {int(l): 'cellpose_merged' for l, n in groups.items() if n > 1}
 
 
+def msi_rescue_max_area_px(field_px) -> float:
+    """v7: largest uncovered blob the rescue may turn into a mask, in segmentation px."""
+    ceiling = float(MAX_CELL_FRACTION_OF_FIELD) * float(field_px)
+    return ceiling if MSI_RESCUE_MAX_AREA_PX is None else min(float(MSI_RESCUE_MAX_AREA_PX), ceiling)
+
+
 def apply_msi_rescue(masks, mask_source, image_for_cellpose, upscale_area, folder_name):
-    """v2 (2): MSI-guided rescue of bright ion-image blobs no mask covers. Returns (masks, rescued ids)."""
+    """
+    v2 (2): MSI-guided rescue of bright ion-image blobs no mask covers.
+    v7: returns (masks, rescued ids, refused) - `refused` numbers the blobs that were too large
+    to be one cell (0 = none), see msi_rescue_masks.
+    """
     rescued_ids = []
+    refused = np.zeros(np.shape(masks)[:2], dtype=np.uint16)
     if not MSI_RESCUE_ENABLED:
-        return masks, rescued_ids
+        return masks, rescued_ids, refused
     try:
         _min_px = float(MSI_RESCUE_MIN_AREA_MSI_PX) * upscale_area
+        _max_px = msi_rescue_max_area_px(masks.size)
         _n_before = int((np.unique(masks) > 0).sum())
-        masks, rescued_ids = msi_rescue_masks(masks, image_for_cellpose, _min_px,
-                                              max_overlap=MSI_RESCUE_MAX_OVERLAP, open_px=MSI_RESCUE_OPEN_PX)
+        masks, rescued_ids, refused = msi_rescue_masks(masks, image_for_cellpose, _min_px,
+                                                       max_overlap=MSI_RESCUE_MAX_OVERLAP,
+                                                       open_px=MSI_RESCUE_OPEN_PX, max_area_px=_max_px)
         for rid in rescued_ids:
             mask_source[int(rid)] = 'msi_rescue'
         print(f"[S2] {folder_name}: MSI rescue added {len(rescued_ids)} mask(s) to {_n_before} "
-              f"(min {_min_px:.0f} px = {MSI_RESCUE_MIN_AREA_MSI_PX:g} MSI px, "
+              f"(min {_min_px:.0f} px = {MSI_RESCUE_MIN_AREA_MSI_PX:g} MSI px, max {_max_px:.0f} px, "
               f"max existing overlap {MSI_RESCUE_MAX_OVERLAP:.0%}).")
+        if refused.any():
+            _areas = np.bincount(refused.ravel())[1:]
+            print(f"[S2] ⚠️ {folder_name}: MSI rescue REFUSED {len(_areas)} blob(s) larger than {_max_px:.0f} px "
+                  f"(largest {int(_areas.max())} px; together {int(_areas.sum())} px = "
+                  f"{100 * _areas.sum() / masks.size:.1f}% of the field): ion signal that no mask covers.")
     except Exception as e:
         print(f"[S2] {folder_name}: MSI rescue failed ({e}); continuing without it.")
-    return masks, rescued_ids
+    return masks, rescued_ids, refused
 
 
-def stage2_remerge_worker(subdir: Path) -> bool:
+def cellpose_thresholds_for_folder(folder_name, n_optical_channels):
+    """
+    (flow_threshold, cellprob_threshold, niter) of the stage 2 Cellpose run for this folder,
+    by the morphology its name stands for. v7: moved out of stage2_cellpose_worker (values
+    unchanged) so the second pass in refused rescue regions starts from the same settings.
+    """
+    name_lower = str(folder_name).lower()
+    if 'neuro' in name_lower:
+        # Neurons: sprawling networks. Brightfield-only wells (one optical channel, the 11302
+        # Neurons_*_S3B1 set): at -6 Cellpose tiles ~98% of the field, background included;
+        # stained wells need -6. The large niter lets flows trace back up long axons.
+        return 0.0, (-2.0 if n_optical_channels == 1 else -6.0), 2500
+    if 'astro' in name_lower or 'micro' in name_lower:
+        # Astrocytes / microglia: singular cell bodies. niter None = Cellpose derives it from the diameter.
+        return 0.0, -6.0, None
+    return 0.4, 0.0, None
+
+
+def align_to_msi_frame(labels, rot_code, tx, ty):
+    """
+    v7: stage 2's own optical -> MSI correction for a label image: pad to square, cv2.rotate,
+    integer shift (nearest neighbour), unpad - what stage2_cellpose_worker applies to its masks,
+    here from the rotation code and shift it stored in the h5 (rot_code < 0 = no rotation).
+    """
+    h, w = labels.shape[:2]
+    s = max(h, w)
+    pt, pl = (s - h) // 2, (s - w) // 2
+    sq = cv2.copyMakeBorder(labels.astype(np.float32), pt, s - h - pt, pl, s - w - pl, cv2.BORDER_CONSTANT, value=0)
+    if rot_code is not None and int(rot_code) >= 0:
+        sq = cv2.rotate(sq, int(rot_code))
+    if tx or ty:
+        sq = cv2.warpAffine(sq, np.float32([[1, 0, tx], [0, 1, ty]]), (s, s), flags=cv2.INTER_NEAREST)
+    return sq[pt:pt + h, pl:pl + w].astype(np.int32)
+
+
+def rescue_second_pass(subdir: Path, model, masks, mask_source, refused, stored=None):
+    """
+    v7 (2): second Cellpose pass on the optical image for a well where the MSI rescue refused
+    a region (apply_msi_rescue). Cellpose runs on the whole stage 2 input at the first-pass
+    settings with the cell probability threshold shifted by RESCUE_SECOND_PASS_CELLPROB_SHIFT,
+    its masks are brought onto the MSI grid with the rotation and shift stage 2 stored, and
+    those lying at least RESCUE_SECOND_PASS_MIN_INSIDE inside a refused region are added where
+    no first-pass mask is (then the folder's merge, as for the first pass).
+
+    `stored` = (masks_pass2_raw, pass2_settings) of an earlier run; re-used when the settings
+    still match, so the re-merge path needs no Cellpose. `model` None and nothing stored = the
+    pass cannot run here; the region stays unsegmented and the report says so.
+
+    Returns (masks, info, masks_pass2_raw or None, pass2_settings). `info` is the per-well
+    record written to PREMSI_seg.npy and <name>_rescue_refused_per_well.csv.
+    """
+    field_px = int(masks.size)
+    inside = refused > 0
+    refused_px = int(np.count_nonzero(inside))
+    info = {"refused_regions": int(refused.max()), "refused_px": refused_px,
+            "refused_pct_field": round(100.0 * refused_px / field_px, 2),
+            "largest_refused_px": int(np.bincount(refused.ravel())[1:].max()) if refused_px else 0,
+            "second_pass": "not needed", "second_pass_cellprob": "", "second_pass_masks": 0,
+            "unsegmented_px": refused_px, "unsegmented_pct_field": round(100.0 * refused_px / field_px, 2)}
+    if not refused_px:
+        return masks, info, None, ""
+    if not RESCUE_SECOND_PASS_ENABLED:
+        info["second_pass"] = "off"
+        return masks, info, None, ""
+    pass2, settings = None, ""
+    try:
+        with h5py.File(subdir / "PREMSI_stage1_ready.h5", 'r') as f:
+            imgs_cp = f["imgs_cp"][:]
+            rot_code = int(f.attrs["stage2_rot_code"]) if "stage2_rot_code" in f.attrs else -1
+            tx = int(f.attrs["stage2_shift_x"]) if "stage2_shift_x" in f.attrs else 0
+            ty = int(f.attrs["stage2_shift_y"]) if "stage2_shift_y" in f.attrs else 0
+        if imgs_cp.ndim == 2:
+            imgs_cp = imgs_cp[:, :, np.newaxis]
+        cp_flow, cp_prob, cp_niter = cellpose_thresholds_for_folder(subdir.name, imgs_cp.shape[2])
+        cp_prob2 = cp_prob + float(RESCUE_SECOND_PASS_CELLPROB_SHIFT)
+        settings = f"cellprob={cp_prob2:g};flow={cp_flow:g};niter={cp_niter};channels={CELLPOSE_INPUT_CHANNELS}"
+        info["second_pass_cellprob"] = cp_prob2
+        if (stored is not None and stored[0] is not None and stored[1] == settings
+                and np.shape(stored[0]) == masks.shape):
+            pass2 = np.asarray(stored[0]).astype(np.int32)
+            info["second_pass"] = "stored masks"
+        elif model is None:
+            info["second_pass"] = "not run (no Cellpose model)"
+            print(f"[S2] ⚠️ {subdir.name}: second pass NOT run (no Cellpose model in this run); "
+                  f"{refused_px} px of refused rescue region stay unsegmented.")
+            return masks, info, None, settings
+        else:
+            img_rgb_8bit = build_cellpose_input(imgs_cp)
+            if CELLPOSE_INPUT_CHANNELS == 'all':
+                imgs_for_model = img_rgb_8bit
+            else:
+                single = img_rgb_8bit[:, :, int(CELLPOSE_INPUT_CHANNELS)]
+                imgs_for_model = np.stack([single, single, single], axis=-1)
+            print(f"[S2] {subdir.name}: second Cellpose pass for the refused rescue region(s), "
+                  f"cellprob {cp_prob2:g} (first pass {cp_prob:g})...")
+            m2, _, _ = model.eval(imgs_for_model, batch_size=64, flow_threshold=cp_flow,
+                                  cellprob_threshold=cp_prob2, niter=cp_niter)
+            pass2 = align_to_msi_frame(np.asarray(m2), rot_code, tx, ty)
+            if pass2.shape != masks.shape:
+                raise ValueError(f"second-pass masks {pass2.shape} vs first-pass masks {masks.shape}")
+            info["second_pass"] = "run"
+
+        # second-pass masks that lie mostly inside a refused region, on pixels no mask holds yet
+        ids, total = np.unique(pass2[pass2 > 0], return_counts=True)
+        ids_in, n_in = np.unique(pass2[(pass2 > 0) & inside], return_counts=True)
+        frac_in = n_in / total[np.searchsorted(ids, ids_in)]
+        keep = ids_in[frac_in >= float(RESCUE_SECOND_PASS_MIN_INSIDE)]
+        add = np.where(np.isin(pass2, keep) & (masks == 0), pass2, 0).astype(np.int32)
+        add, merged = merge_masks_for_folder(add, subdir.name)
+        add_ids, inverse = np.unique(add, return_inverse=True)
+        inverse = inverse.reshape(add.shape)
+        if add_ids.size and add_ids[0] != 0:
+            add_ids = np.concatenate(([0], add_ids))
+            inverse = inverse + 1
+        out = masks.astype(np.int32).copy()
+        offset = int(out.max())
+        new_label = np.where(inverse > 0, inverse + offset, 0).astype(np.int32)
+        out[new_label > 0] = new_label[new_label > 0]
+        for k in range(1, len(add_ids)):
+            mask_source[offset + k] = 'cellpose_merged' if int(add_ids[k]) in merged else 'cellpose_pass2'
+        left = int(np.count_nonzero(inside & (out == 0)))
+        info.update({"second_pass_masks": int(len(add_ids) - 1), "unsegmented_px": left,
+                     "unsegmented_pct_field": round(100.0 * left / field_px, 2)})
+        print(f"[S2] {subdir.name}: second pass ({info['second_pass']}) added {info['second_pass_masks']} mask(s) "
+              f"in the refused region(s); {left} px ({info['unsegmented_pct_field']:.1f}% of the field) of them "
+              f"stay unsegmented.")
+        return out, info, pass2, settings
+    except Exception as e:
+        info["second_pass"] = f"failed ({e})"
+        print(f"[S2] {subdir.name}: second pass failed ({e}); the refused region(s) stay unsegmented.")
+        return masks, info, pass2, settings
+
+
+def seg_record(masks, masks_raw, mask_source, folder_name, stage1_run_id, refused, rescue_info,
+               masks_pass2_raw, pass2_settings):
+    """v7: the PREMSI_seg.npy dict - the v4/v5 keys plus the refused rescue regions and the second pass."""
+    rec = {"masks": masks, "masks_raw": masks_raw, "mask_source": mask_source,
+           "merge_rule": stage2_merge_rule(folder_name), "stage1_run_id": stage1_run_id,
+           "rescue_refused": refused, "rescue_info": rescue_info}
+    if masks_pass2_raw is not None:
+        rec["masks_pass2_raw"] = masks_pass2_raw
+        rec["pass2_settings"] = pass2_settings
+    return rec
+
+
+def write_rescue_refused_table():
+    """
+    v7: <name>_rescue_refused_per_well.csv - one row per segmented folder, from 'rescue_info' in
+    PREMSI_seg.npy: refused rescue regions, what the second pass added, what stays unsegmented.
+    """
+    rows = []
+    for d in sorted(p for p in MASTER_DIR.iterdir() if p.is_dir()):
+        seg_path = d / "PREMSI_seg.npy"
+        if not seg_path.exists():
+            continue
+        try:
+            seg = np.load(seg_path, allow_pickle=True).item()
+            info = seg.get("rescue_info") if isinstance(seg, dict) else None
+        except Exception:
+            info = None
+        if info:
+            rows.append({"sample name": d.name, **info})
+    if not rows:
+        return
+    table = pd.DataFrame(rows)
+    out_path = MASTER_DIR / f"{MASTER_DIR.name}_rescue_refused_per_well.csv"
+    table.to_csv(out_path, index=False)
+    flagged = table[table["refused_regions"] > 0]
+    print(f"[S2] Refused rescue regions: {len(flagged)} of {len(table)} well(s) -> {out_path.name}")
+    if len(flagged):
+        print(flagged.to_string(index=False))
+
+
+def stage2_remerge_worker(subdir: Path, model=None) -> bool:
     """
     v4: re-apply the merge, and the MSI rescue that depends on it, to the UNMERGED Cellpose
     masks stored in PREMSI_seg.npy, and redraw the audit. No Cellpose. Returns False when
@@ -367,11 +576,15 @@ def stage2_remerge_worker(subdir: Path) -> bool:
 
     print(f"[S2] ▶ {subdir.name}  (re-merging the stored Cellpose masks, no Cellpose run)")
     masks, mask_source = merge_masks_for_folder(masks_raw, subdir.name)
-    masks, rescued_ids = apply_msi_rescue(masks.astype(np.int32), mask_source, image_for_cellpose,
-                                          msi_upscale_area(image_for_cellpose, native_msi_shape), subdir.name)
-    np.save(seg_out, {"masks": masks, "masks_raw": masks_raw, "mask_source": mask_source,
-                      "merge_rule": stage2_merge_rule(subdir.name),
-                      "stage1_run_id": seg.get("stage1_run_id", "")}, allow_pickle=True)
+    masks, rescued_ids, refused = apply_msi_rescue(masks.astype(np.int32), mask_source, image_for_cellpose,
+                                                   msi_upscale_area(image_for_cellpose, native_msi_shape),
+                                                   subdir.name)
+    # v7: second pass in the refused regions; the stored second-pass masks are re-used when they fit
+    masks, rescue_info, masks_pass2_raw, pass2_settings = rescue_second_pass(
+        subdir, model, masks, mask_source, refused,
+        stored=(seg.get("masks_pass2_raw"), seg.get("pass2_settings", "")))
+    np.save(seg_out, seg_record(masks, masks_raw, mask_source, subdir.name, seg.get("stage1_run_id", ""),
+                                refused, rescue_info, masks_pass2_raw, pass2_settings), allow_pickle=True)
     try:
         img_rgb_8bit = build_cellpose_input(imgs_cp)
         if CELLPOSE_INPUT_CHANNELS == 'all':
@@ -708,24 +921,8 @@ def stage2_cellpose_worker(subdir: Path, model, force=False):
     # notes: Dynamically adjust Cellpose flow and probability thresholds based on biological morphology
     folder_name_lower = subdir.name.lower()
 
-    if 'neuro' in folder_name_lower:
-        # Neurons: Sprawling networks.
-        cp_flow = 0.0
-        # Brightfield-only wells (one optical channel, the 11302 Neurons_*_S3B1 set): at -6
-        # Cellpose tiles ~98% of the field, background included. Stained wells need -6.
-        cp_prob = -2.0 if imgs_cp.shape[2] == 1 else -6.0
-        # Force a massive iteration limit so flows can trace all the way back up long axons
-        cp_niter = 2500
-    elif 'astro' in folder_name_lower or 'micro' in folder_name_lower:
-        # Astrocytes / Microglia: Singular cell bodies.
-        cp_flow = 0.0
-        cp_prob = -6.0
-        # None tells Cellpose to just auto-calculate based on cell diameter
-        cp_niter = None
-    else:
-        cp_flow = 0.4
-        cp_prob = 0.0
-        cp_niter = None
+    # v7: the values live in cellpose_thresholds_for_folder (shared with the second pass)
+    cp_flow, cp_prob, cp_niter = cellpose_thresholds_for_folder(subdir.name, imgs_cp.shape[2])
 
     masks, flows, styles = model.eval(
         imgs_for_model,
@@ -950,14 +1147,18 @@ def stage2_cellpose_worker(subdir: Path, model, force=False):
             print(f"[S2] {subdir.name}: MSI-channel pass failed ({e}); keeping the optical-only masks.")
 
     # v2 (2): MSI-guided rescue of bright ion-image blobs no mask covers
-    masks, rescued_ids = apply_msi_rescue(masks.astype(np.int32), mask_source, image_for_cellpose,
-                                          upscale_area, subdir.name)
+    masks, rescued_ids, refused = apply_msi_rescue(masks.astype(np.int32), mask_source, image_for_cellpose,
+                                                   upscale_area, subdir.name)
+
+    # v7 (2): second pass on the optical image where the rescue refused a region. It reads the
+    # rotation and shift written to the h5 just above.
+    masks, rescue_info, masks_pass2_raw, pass2_settings = rescue_second_pass(
+        subdir, model, masks, mask_source, refused)
 
     # v4: masks_raw = Cellpose's own masks (aligned, before merge and rescue), so a change to
     # the merge settings can be re-applied without Cellpose (STAGE2_REMERGE_FROM_RAW)
-    seg_data = {"masks": masks, "masks_raw": masks_raw, "mask_source": mask_source,
-                "merge_rule": stage2_merge_rule(subdir.name),
-                "stage1_run_id": stage1_run_id}
+    seg_data = seg_record(masks, masks_raw, mask_source, subdir.name, stage1_run_id,
+                          refused, rescue_info, masks_pass2_raw, pass2_settings)
     np.save(seg_out, seg_data, allow_pickle=True)
 
     # v3.1: top panel recoloured (channel 0 grey, 1 green, 2 blue), see STAGE2_AUDIT_CHANNEL_COLORS
@@ -1020,7 +1221,7 @@ def run_stage2_cellpose_serial():
             print(f"[S2] {subdir.name}: stage 1 output changed since these masks were made; re-segmenting.")
         elif stale:
             n_stale += 1
-            if STAGE2_REMERGE_FROM_RAW and stage2_remerge_worker(subdir):
+            if STAGE2_REMERGE_FROM_RAW and stage2_remerge_worker(subdir, model):
                 n_remerged += 1
                 continue
             print(f"[S2] {subdir.name}: masks on disk were made with a different merge rule; "
@@ -1038,5 +1239,11 @@ def run_stage2_cellpose_serial():
     if n_redrawn:
         print(f"[S2] Redrew PREMSI_stage2_audit_segmentation.png for {n_redrawn} already-segmented "
               f"folder(s) (STAGE2_REDRAW_AUDIT; no Cellpose run).")
+
+    # v7: per-well table of the refused rescue regions
+    try:
+        write_rescue_refused_table()
+    except Exception as e:
+        print(f"[S2] Refused-region table failed ({e}).")
 
     print(f"[S2] DONE in {time.time() - t0:.1f} s")
