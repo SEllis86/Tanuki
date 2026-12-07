@@ -1,6 +1,6 @@
 """Stage 5 - post-concat analysis: filters, (optional) batch correction, DensMAP / UMAP / t-SNE / PCA / NMF,
 clusterings, mean spectra, QC tables, Bonsai. run_post_concat_analysis() is the inline stage 5 code of
-v5's __main__ block, unchanged."""
+v7's __main__ block, unchanged."""
 from __future__ import annotations
 
 import os
@@ -18,11 +18,11 @@ from plotly.subplots import make_subplots
 from sklearn.cluster import KMeans
 from sklearn.decomposition import NMF, PCA
 from sklearn.neighbors import kneighbors_graph
-from sklearn.preprocessing import MinMaxScaler, RobustScaler
+from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
-from .config import (ALLOW_SINGLETON_BATCHES, ANALYSIS_AREA_BOUNDS_BY_TYPE, ANALYSIS_AREA_MAX_PX,
-    ANALYSIS_AREA_MIN_PX, BONSAI_USE_RAW_INTENSITIES, COMBAT_BATCH_COL, COMBAT_ENABLED, COMBAT_LABEL,
-    FEATURE_LABEL, FEATURE_TAG, MASTER_DIR, MEAN_SPECTRUM_ANNOTATE_TOP, MEAN_SPECTRUM_ENABLED,
+from .config import (ALLOW_SINGLETON_BATCHES, ANALYSIS_AREA_BOUNDS_BY_TYPE, ANALYSIS_AREA_MAX_BY_SOURCE,
+    ANALYSIS_AREA_MAX_PX, ANALYSIS_AREA_MIN_PX, BONSAI_USE_RAW_INTENSITIES, COMBAT_BATCH_COL, COMBAT_ENABLED,
+    COMBAT_LABEL, FEATURE_LABEL, FEATURE_TAG, MASTER_DIR, MEAN_SPECTRUM_ANNOTATE_TOP, MEAN_SPECTRUM_ENABLED,
     MEAN_SPECTRUM_GROUPS, MEAN_SPECTRUM_HIGHLIGHT_FLOOR, MEAN_SPECTRUM_HIGHLIGHT_FOLD,
     MEAN_SPECTRUM_HIGHLIGHT_TOP_N, MEAN_SPECTRUM_LOG_Y, MEAN_SPECTRUM_SOURCE, MZ_COL_PRECISION, N_CLUSTERS,
     RANDOM_SEED, SPLIT_POS_NEG, USE_MORPHOLOGY_FEATURES, ZERO_RATE_PER_CELL_TYPE, ZERO_RATE_THRESHOLD)
@@ -359,8 +359,84 @@ def write_group_mean_spectra(df, feature_cols, values, group_col, tag='raw',
 # STAGE 5 - POST-CONCAT ANALYSIS (v5: inline in the __main__ block)
 # ============================================================
 
+def write_cell_size_densmap(df, base, size_col='area_pixels'):
+    """
+    v5.1 (2026-11-02): the DensMAPs side by side with every cell coloured by its size, the
+    number of segmentation pixels in its mask (viridis). The linear colour scale is capped at
+    the 99th percentile so the few largest cells (astrocytes reach ~13,000 px) do not flatten
+    the rest; a button switches to log10 over the full range. Panels: uncorrected mass only,
+    uncorrected with FEATURE_LABEL, and the corrected one only when batch correction actually
+    ran (otherwise it is the same data). Writes <base>.html (+ .png). Never fatal.
+    """
+    try:
+        if size_col not in df.columns:
+            print(f'⚠️ No {size_col} column - cell-size DensMAP skipped.')
+            return
+        corrected = 'ComBatApplied' not in df.columns or bool(df['ComBatApplied'].any())
+        panels = [(p, label) for p, label, show in (
+            ('DensMAP_UncorrMassOnly', 'Uncorrected, mass only', True),
+            ('DensMAP_Uncorrected', f'Uncorrected, {FEATURE_LABEL}', True),
+            ('DensMAP_Corrected', f'{COMBAT_LABEL}, {FEATURE_LABEL}', corrected))
+            if show and f'{p}1' in df.columns and f'{p}2' in df.columns]
+        if not panels:
+            print('⚠️ No DensMAP coordinates - cell-size DensMAP skipped.')
+            return
+        size = pd.to_numeric(df[size_col], errors='coerce')
+        sub = df.loc[size.notna() & (size > 0)].sample(frac=1.0, random_state=RANDOM_SEED)  # neutral draw order
+        px = sub[size_col].astype(float).to_numpy()
+        p99 = float(np.percentile(px, 99))
+        n_above = int((px > p99).sum())
+        label_col = next((c for c in ('CellType', 'Individual Sample Type') if c in sub.columns), None)
+        custom = np.column_stack([sub['sample name'].astype(str), sub['mask_id'].astype(str),
+                                  sub[label_col].astype(str) if label_col else np.full(len(sub), ''), px])
+        hover = ('%{customdata[0]}  cell %{customdata[1]}<br>%{customdata[2]}'
+                 '<br><b>%{customdata[3]:.0f} px</b><extra></extra>')
+        scales = {
+            'Linear scale': (px, float(px.min()), p99,
+                             f'pixels per cell<br><sup>capped at the 99th pct ({p99:.0f}),'
+                             f'<br>{n_above} cells above</sup>'),
+            'Log10 scale': (np.log10(px), float(np.log10(px.min())), float(np.log10(px.max())),
+                            'log10 pixels per cell'),
+        }
+
+        def coloraxis(values, cmin, cmax, title):
+            return dict(colorscale='Viridis', cmin=cmin, cmax=cmax,
+                        colorbar=dict(title=dict(text=title), thickness=14, len=0.9))
+
+        n = len(panels)
+        fig = make_subplots(rows=1, cols=n, subplot_titles=[label for _, label in panels],
+                            horizontal_spacing=0.06)
+        for j, (p, _) in enumerate(panels, start=1):
+            fig.add_trace(go.Scatter(
+                x=sub[f'{p}1'], y=sub[f'{p}2'], mode='markers', name=p, showlegend=False,
+                marker=dict(size=4, color=px, coloraxis='coloraxis', opacity=0.85),
+                customdata=custom, hovertemplate=hover), row=1, col=j)
+            fig.update_xaxes(title_text=f'{p}1', showticklabels=False, zeroline=False, row=1, col=j)
+            fig.update_yaxes(title_text=f'{p}2', showticklabels=False, zeroline=False, row=1, col=j)
+        fig.update_layout(
+            coloraxis=coloraxis(*scales['Linear scale']),
+            updatemenus=[dict(type='buttons', direction='right', x=1.0, xanchor='right', y=1.13,
+                              yanchor='bottom', showactive=True,
+                              buttons=[dict(label=name, method='update',
+                                            args=[{'marker.color': [vals[0]] * n},
+                                                  {'coloraxis': coloraxis(*vals)}])
+                                       for name, vals in scales.items()])],
+            title=dict(text=f'DensMAP coloured by cell size<br><sup>{len(sub):,} cells; median '
+                            f'{np.median(px):.0f} segmentation px; {size_col}</sup>', x=0.0, xanchor='left'),
+            template='plotly_white', height=640, margin=dict(t=150, l=40, r=40, b=40))
+        fig.write_html(f'{base}.html', include_plotlyjs='cdn', default_width='100%',
+                       config={'responsive': True})
+        try:
+            fig.write_image(f'{base}.png', width=520 * n + 160, height=640, scale=2)
+        except Exception as e:
+            print(f'PNG export skipped for {base} ({e}) - HTML still written.')
+        print(f'📏 Cell-size DensMAP ({n} panel(s), median {np.median(px):.0f} px) -> {base}.html')
+    except Exception as e:
+        print(f'⚠️ Cell-size DensMAP failed ({type(e).__name__}: {e}); the rest of the run is unaffected.')
+
+
 def run_post_concat_analysis():
-    """Everything between the concat and the benchmark file in v5's __main__ block, unchanged: reads the
+    """Everything between the concat and the benchmark file in v7's __main__ block, unchanged: reads the
     concatenated tables in MASTER_DIR, writes cleaned_feature_matrix.csv and every plot / table, runs the
     Bonsai stage. Returns what the benchmark file and the Dash viewer need."""
     # set from what actually happened; write_group_mean_spectra and the Dash viewer read it
@@ -468,21 +544,36 @@ def run_post_concat_analysis():
     area_vals = pd.to_numeric(final_df_avg[area_col], errors='coerce')
     _too_small = _area_lo.notna() & area_vals.notna() & (area_vals < _area_lo)
     _too_big = _area_hi.notna() & area_vals.notna() & (area_vals > _area_hi)
+    # v6: upper bound per mask_source (ANALYSIS_AREA_MAX_BY_SOURCE), counted only for cells
+    # the per-type bounds keep
+    if ANALYSIS_AREA_MAX_BY_SOURCE and "mask_source" in final_df_avg.columns:
+        _src_hi = pd.to_numeric(final_df_avg["mask_source"].map(dict(ANALYSIS_AREA_MAX_BY_SOURCE)),
+                                errors='coerce')
+    else:
+        _src_hi = pd.Series(np.nan, index=final_df_avg.index)
+    _too_big_src = ~_too_small & ~_too_big & _src_hi.notna() & area_vals.notna() & (area_vals > _src_hi)
 
     print("Area distribution by cell type (segmentation px, ~1.3 um/px):")
     print(area_vals.groupby(_area_ct.rename('CellType')).describe(percentiles=[.05, .5, .95, .99]).round(0).to_string())
-    _area_report = pd.DataFrame({"CellType": _area_ct, "below_min": _too_small, "above_max": _too_big}) \
+    _area_report = pd.DataFrame({"CellType": _area_ct, "below_min": _too_small, "above_max": _too_big,
+                                 "above_source_max": _too_big_src}) \
         .groupby("CellType").agg(cells=("below_min", "size"),
                                  below_min=("below_min", "sum"),
-                                 above_max=("above_max", "sum"))
+                                 above_max=("above_max", "sum"),
+                                 above_source_max=("above_source_max", "sum"))
     _area_report["min_px"] = [ANALYSIS_AREA_BOUNDS_BY_TYPE.get(t, _area_default)[0] for t in _area_report.index]
     _area_report["max_px"] = [ANALYSIS_AREA_BOUNDS_BY_TYPE.get(t, _area_default)[1] for t in _area_report.index]
-    _area_report["kept_pct"] = (100 * (1 - (_area_report["below_min"] + _area_report["above_max"])
+    _area_report["kept_pct"] = (100 * (1 - (_area_report["below_min"] + _area_report["above_max"]
+                                            + _area_report["above_source_max"])
                                        / _area_report["cells"])).round(1)
     print("Area filter by cell type:")
     print(_area_report.to_string())
+    if _too_big_src.any():
+        _src_counts = final_df_avg.loc[_too_big_src, "mask_source"].value_counts()
+        print("   above_source_max (ANALYSIS_AREA_MAX_BY_SOURCE): " + ", ".join(
+            f"{s} > {ANALYSIS_AREA_MAX_BY_SOURCE[s]} px: {int(n)}" for s, n in _src_counts.items()))
 
-    mask_valid_area = ~(_too_small | _too_big)
+    mask_valid_area = ~(_too_small | _too_big | _too_big_src)
     final_df_avg = final_df_avg[mask_valid_area].reset_index(drop=True)
     final_df_avg.to_csv(r'postfilteravg.csv', index=False, na_rep='0')
     print("After area filter:", len(final_df_avg))
@@ -508,9 +599,8 @@ def run_post_concat_analysis():
               f"{int(_keep_feature.sum())} kept, {int((_keep_feature & ~_pooled_pass).sum())} of them "
               f"would have been dropped by the pooled rule")
         print(f"   features passing, by cell type: {_type_pass.sum(axis=1).to_dict()}")
-        print("   NOTE: a feature that is mostly zero across ALL cells has an interquartile range of 0,")
-        print("   which RobustScaler leaves unscaled, so it carries little weight in UMAP/DensMAP/t-SNE.")
-        print("   NMF (MinMax), Bonsai and the mean spectra use it fully.")
+        print("   NOTE: DensMAP/UMAP/t-SNE/PCA/Leiden use every kept m/z z-scored (StandardScaler, v6.1);")
+        print("   NMF (MinMax), Bonsai and the mean spectra use the unscaled values.")
     else:
         _keep_feature = _pooled_pass
     cols_to_drop = _keep_feature.index[~_keep_feature].unique().tolist()
@@ -724,7 +814,12 @@ def run_post_concat_analysis():
     print("🧬 Running DensMAP on UNCORRECTED data for comparison...")
 
     # Scale the raw uncorrected mass data
-    X_mass_uncorrected = RobustScaler().fit_transform(final_df_avg[feature_cols].values)
+    # v6.1: each m/z is z-scored (StandardScaler). RobustScaler divided by the interquartile
+    # range, and for an m/z detected in ~25% of cells the 75th percentile is a near-zero value
+    # (~1e-10): that m/z was blown up ~10^5-fold and, after the L2 step, owned every cell that
+    # had it. In v6's 6,393 GBA cells half the cells were >90% one m/z (777.53, 775.57, 590.42),
+    # which drew the thin strings and knots in the DensMAPs. z-scored, none is.
+    X_mass_uncorrected = StandardScaler().fit_transform(final_df_avg[feature_cols].values)
     X_mass_uncorrected = normalize(X_mass_uncorrected, norm='l2')
 
     # Combine Mass + Morph for uncorrected baseline
@@ -800,8 +895,9 @@ def run_post_concat_analysis():
     # =========================================================================
     print("🧬 Running DensMAP on CORRECTED data...")
 
-    # Scale the new PyComBat corrected mass data
-    X_scaled = RobustScaler().fit_transform(final_df_avg[feature_cols].values)
+    # Scale the new PyComBat corrected mass data (v6.1: z-scored, see the uncorrected block above;
+    # X_scaled also feeds UMAP, t-SNE, PCA and the Leiden kNN graph)
+    X_scaled = StandardScaler().fit_transform(final_df_avg[feature_cols].values)
     X_mass_corrected = normalize(X_scaled, norm='l2')
 
     # Combine Corrected Mass + Morph
@@ -966,6 +1062,12 @@ def run_post_concat_analysis():
         )
 
         fig.update_traces(marker=dict(size=marker_size, sizemode='diameter'))
+        if not intensity_col and len(fig.data) > 1:
+            # v6.1: draw the biggest group first, so a large group (neurons) no longer hides a
+            # smaller one drawn before it; legendrank keeps the legend in order_list order.
+            for _rank, _tr in enumerate(fig.data):
+                _tr.legendrank = 1000 + _rank
+            fig.data = tuple(sorted(fig.data, key=lambda _tr: -len(_tr.x)))
 
         if intensity_col:
             fig.update_layout(coloraxis_colorbar=dict(
@@ -1180,6 +1282,8 @@ def run_post_concat_analysis():
     if COMBAT_BATCH_COL != "Batch" and COMBAT_BATCH_COL in final_df_avg.columns:
         create_densmap_triptych_html(final_df_avg, COMBAT_BATCH_COL,
                                      filename=f'densmap_triptych_{COMBAT_BATCH_COL.lower()}.html')
+    # v5.1: every DensMAP coloured by cell size (pixels per cell)
+    write_cell_size_densmap(final_df_avg, f'densmap_by_cell_size_{FEATURE_TAG}')
 
     if 'DensMAP_UncorrMassOnly1' in final_df_avg.columns:
         create_scatter_plot(final_df_avg, 'DensMAP_UncorrMassOnly1', 'DensMAP_UncorrMassOnly2',

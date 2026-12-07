@@ -1,4 +1,5 @@
-"""Settings for the Tanuki pipeline: v5's USER SETTINGS block, unchanged except for the paths.
+"""Settings for the Tanuki pipeline: the USER SETTINGS block of tanuki2026IPSC_phasecorr_reg_v7.py,
+unchanged except for the paths.
 
 Every setting is an UPPER_CASE name below, with the reasoning behind its default. A run overrides
 them without editing this file (see RUN-TIME OVERRIDES at the end):
@@ -130,6 +131,11 @@ MIN_CELL_AREA_PX = 50           # stage 3: rows below this are never written out
 # the merge skip list, so changing which folders are merged silently moved this gate too.
 STAGE3_NEURO_MIN_AREA_KEYWORDS = ('neuro',)
 NEURO_MIN_CELL_AREA_PX = 200
+# v7: upper limit for every cell type and every mask source, as a fraction of the well's image.
+# Stage 3 never writes out an object above it, and the MSI rescue never creates one. On the
+# v6.1 masks only the two giant rescue regions of A5 / B2_Neurons_11302 exceed it (49% and 42%
+# of the field; the next largest object is 3.5%), so it is a safety net, not a size filter.
+MAX_CELL_FRACTION_OF_FIELD = 0.20
 ANALYSIS_AREA_MIN_PX = 100      # post-concat analysis filter: default for cell types not listed below
 ANALYSIS_AREA_MAX_PX = 2000
 # v3: post-concat (min, max) per cell type, in segmentation pixels (~1.3 um/px, so
@@ -142,10 +148,29 @@ ANALYSIS_AREA_MAX_PX = 2000
 # removed; set a cap from the 95th/99th percentile once the largest astro masks have been
 # checked for clumps in the Dash viewer (colour by area_pixels, click the outliers).
 ANALYSIS_AREA_BOUNDS_BY_TYPE = {
-    'ASTRO': (100, 13000),  # tighten after looking at the largest masks
-    'MICRO': (100, 3500),
+    'ASTRO': (500, 13000),  # v6: min 100 -> 500
+    'MICRO': (500, 3500),   # v6: min 100 -> 500
     'NEURO': (200, 2000),
 }
+# v6: astrocytes and microglia start at 500 px. Checked against Cellpose at its default
+# settings (cellprob 0, flow 0.4) on 15 GBA test wells, 99% of the astro and 95% of the micro
+# masks under 500 px held no cell: slivers between cells, debris, and stripes cut out of a
+# big astrocyte. From 500 px up to the caps, 82-100% are one cell each and none is a clump,
+# so the large astro/micro masks are real cells and their caps stay. The neuron minimum stays
+# 200: Cellpose at its default finds almost nothing in the 11291 neuron wells, so small
+# neuron masks could not be checked there. On the 21 Oct matrix this removes 351 astro and
+# 731 micro cells.
+#
+# v6: an extra upper bound per mask_source (the stage 2 provenance column), applied on top
+# of the per-type bounds. None = no bound for that source; an unlisted source has none.
+#   'cellpose_merged' - neuron objects built by merge_touching_masks. In the neuron test
+#       wells every clump of several cells was a merged object (unmerged Cellpose masks held
+#       none at any size), and of the merged objects of 1500-2000 px only 20% (11450) and
+#       27% (11302) were one cell; the rest were clumps or background. 659 cells.
+#   'msi_rescue' - stage 2 gives rescued masks no upper size, and they reached 303,105 px
+#       (most of the field) in A5_Neurons_11302_S3B1. 10 cells.
+# Both are applied by the stage 5 area filter only; the masks on disk are not changed.
+ANALYSIS_AREA_MAX_BY_SOURCE = {'cellpose_merged': 1500, 'msi_rescue': 2000}
 
 # Feature QC.
 ZERO_RATE_THRESHOLD = 0.5       # drop an m/z whose zero rate exceeds this
@@ -357,6 +382,21 @@ MSI_RESCUE_ENABLED = True
 MSI_RESCUE_MIN_AREA_MSI_PX = 2.0
 MSI_RESCUE_MAX_OVERLAP = 0.30
 MSI_RESCUE_OPEN_PX = 3                  # morphological opening on the MSI binary; 0 = off
+# v7: a blob whose uncovered part is larger than this (segmentation px) is REFUSED: no mask is
+# written, the region is stored in PREMSI_seg.npy ('rescue_refused') and reported per well.
+# 2000 = the stage 5 cap for rescued masks (ANALYSIS_AREA_MAX_BY_SOURCE), i.e. the largest
+# rescued object the analysis accepted anyway; the 24 larger ones of the v6.1 run (2,026 to
+# 303,105 px) were created and then dropped. MAX_CELL_FRACTION_OF_FIELD is the ceiling whatever
+# is set here. None = only that ceiling.
+MSI_RESCUE_MAX_AREA_PX = 2000
+# v7: wells with a refused region get a second Cellpose pass on the optical image, the first-pass
+# settings with the cell probability threshold shifted by RESCUE_SECOND_PASS_CELLPROB_SHIFT
+# (-2: brightfield-only neuron wells go from -2 to -4, as in reseg_11302_neurons). A second-pass
+# mask is added when at least RESCUE_SECOND_PASS_MIN_INSIDE of it lies in a refused region; only
+# its pixels that no first-pass mask holds are written.
+RESCUE_SECOND_PASS_ENABLED = True
+RESCUE_SECOND_PASS_CELLPROB_SHIFT = -2.0
+RESCUE_SECOND_PASS_MIN_INSIDE = 0.5
 
 # ---- stage 2 trial controls (v2) ----
 # Non-empty list = stage 2 runs only on these folder names. STAGE2_FORCE_RESEGMENT = True

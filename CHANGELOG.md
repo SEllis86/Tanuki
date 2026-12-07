@@ -1,7 +1,21 @@
 # Changelog
 
-Version history of the single-file pipeline `tanuki2026IPSC_phasecorr_reg_v5.py` and its predecessors,
-as written in the script's header. Version 5 is the code in `src/tanuki`.
+Version history of the single-file pipeline `tanuki2026IPSC_phasecorr_reg_v7.py` and its predecessors,
+as written in the script's header. Version 7 is the code in `src/tanuki`.
+
+## 7.0.0 - v7 in the package (2026-12-07)
+
+- The changes of the script versions v5.1, v6, v6.1 and v7 (below), ported function by function; every
+  function in `src/tanuki` again matches the script's code.
+  - stage 2: the MSI rescue refuses blobs too large to be one cell (`MSI_RESCUE_MAX_AREA_PX`) and runs a
+    second Cellpose pass there (`RESCUE_SECOND_PASS_*`); `<run>_rescue_refused_per_well.csv`.
+  - stage 3: objects over `MAX_CELL_FRACTION_OF_FIELD` of the image are not written out.
+  - stage 5: astro/micro minimum area 500 px, `ANALYSIS_AREA_MAX_BY_SOURCE`, StandardScaler instead of
+    RobustScaler for the embeddings, biggest group drawn first, `densmap_by_cell_size_<tag>.html`.
+- `COMBAT_ENABLED` stays `False` by default (the v7 script ran with `True`).
+- The stage 2 rule string changed: the first run re-merges every well from its stored Cellpose masks and
+  runs the second pass where a rescue region is refused; stages 3-5 must run again.
+- Tests for the stage 3 field-fraction cap, the rescue refusal and the new settings.
 
 ## 5.0.0 - package (2026-10-29)
 
@@ -15,6 +29,58 @@ as written in the script's header. Version 5 is the code in `src/tanuki`.
 ## Script history (newest first)
 
 ```text
+tanuki2026IPSC_phasecorr_reg_v7.py  (2026-11-12)
+
+= v6.1 + three changes to what stage 2 and stage 3 let through as a cell. Stage 1, the
+Cellpose settings of the first pass, the merge and the analysis are unchanged.
+  1. The MSI rescue refuses large blobs (MSI_RESCUE_MAX_AREA_PX = 2000, never more than
+     MAX_CELL_FRACTION_OF_FIELD of the image). At 5 um MSI pixels the ion image cannot
+     separate touching cells, so a large uncovered blob was written as ONE mask (303,105
+     and 262,686 px in A5 / B2_Neurons_11302) that stage 5 then dropped without a trace.
+     A refused blob is not a mask: it is stored in PREMSI_seg.npy ('rescue_refused',
+     'rescue_info'), printed in the log and listed per well in
+     <name>_rescue_refused_per_well.csv, so a well with signal that no mask covers is flagged.
+  2. Second Cellpose pass on the optical image, only for wells with a refused region
+     (RESCUE_SECOND_PASS_*): the first-pass settings with the cell probability threshold
+     lowered by 2 (brightfield-only neuron wells: -2 -> -4, the setting of the
+     reseg_11302_neurons re-segmentation). Only its masks that lie mostly inside a refused
+     region are added (mask_source 'cellpose_pass2', or 'cellpose_merged' when the neuron
+     merge joined them). What it does not find stays unsegmented and is reported. The raw
+     second-pass masks are stored ('masks_pass2_raw'), so a later re-merge needs no Cellpose.
+  3. MAX_CELL_FRACTION_OF_FIELD = 0.20 at the stage 3 gate, beside the minimum area: an
+     object larger than 20% of the well's image is never written out, whatever its cell
+     type or mask source.
+The stage 2 rule string changed, so the first v7 run re-merges every folder from its stored
+Cellpose masks (seconds each) and runs the second pass where a region was refused; stage 3
+and everything after it must run again.
+TANUKI_MASTER_DIR (environment variable) points the run at another copy of the data folder.
+
+tanuki2026IPSC_phasecorr_reg_v6.py  (2026-11-03)
+
+v6.1 (2026-11-03): the embeddings z-score each m/z (StandardScaler) instead of RobustScaler.
+  RobustScaler divides by the interquartile range, which is ~1e-10 for an m/z detected in
+  ~25% of cells; that m/z then owned every cell that had it (half the GBA cells were >90%
+  one m/z), drawing thin strings and knots in DensMAP/UMAP/t-SNE and steering PCA/Leiden.
+  NMF, Bonsai, volcano, mean spectra and the export are unchanged. The scatter PNG/HTML
+  draw the biggest group first, so neurons no longer hide the astrocytes.
+
+= v5.1 + tighter cell-size limits in the stage 5 area filter. Stages 1-4 and the masks on
+disk are unchanged (no re-segmentation); only which measured cells reach the analysis.
+  1. Astrocyte and microglia minimum 100 -> 500 px (ANALYSIS_AREA_BOUNDS_BY_TYPE): below
+     500 px, 95-99% of their masks hold no cell.
+  2. ANALYSIS_AREA_MAX_BY_SOURCE: merged neuron objects (cellpose_merged) over 1500 px and
+     MSI-rescue masks over 2000 px are dropped.
+  On the 21 Oct GBA matrix: 8,144 -> 6,393 cells (astro 1,299 -> 945, micro 2,470 -> 1,732,
+  neuro 4,375 -> 3,716). The evidence is in the comments at the settings.
+Not fixed here: v5 runs Cellpose at cellprob -6 / flow 0 (default 0 / 0.4), so each micro
+mask carries a ring of background (~40-50% of its area) and stained 11450 neuron masks
+tile the gaps between cells. That needs a re-segmentation.
+
+tanuki2026IPSC_phasecorr_reg_v5.py  (v5.1, 2026-11-02)
+
+densmap_by_cell_size_<tag>.html/.png - the DensMAPs coloured by pixels per cell
+(write_cell_size_densmap). Nothing else changed.
+
 tanuki2026IPSC_phasecorr_reg_v5.py  (2026-10-19)
 
 = v4 + the fixes from the 2026-10-12 code audit.

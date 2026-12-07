@@ -1,5 +1,5 @@
 """Command-line entry point: stages 1-5, the volcano plots + raw export, the benchmark file and the
-Dash viewer, in that order (the __main__ block of tanuki2026IPSC_phasecorr_reg_v5.py).
+Dash viewer, in that order (the __main__ block of tanuki2026IPSC_phasecorr_reg_v7.py).
 
     tanuki --input_dir "D:\\data\\GBA run" --csv_path "D:\\data\\BIGmatched_peaks_raw.csv"
     tanuki --input_dir "D:\\data\\GBA run" --from-stage 5 --no-viewer      (re-run the analysis only)

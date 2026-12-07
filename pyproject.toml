@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tanuki"
-version = "5.0.0"
+version = "7.0.0"
 description = "Single-cell MALDI-MSI + optical microscopy pipeline: registration, Cellpose-SAM segmentation, per-cell features, embeddings, clustering, Bonsai, donor-level volcano plots, Dash viewer"
 readme = "README.md"
 requires-python = ">=3.10"

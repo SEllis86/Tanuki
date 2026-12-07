@@ -36,6 +36,17 @@ def test_unknown_setting_is_an_error():
     assert run_py(code) == "raised"
 
 
+def test_v7_size_settings_override_from_json():
+    """the v6/v7 size limits as they arrive from a --config .json file"""
+    code = ("from tanuki import config as c\n"
+            "c.configure(ANALYSIS_AREA_MAX_BY_SOURCE={'msi_rescue': None, 'cellpose_merged': 1200},\n"
+            "            ANALYSIS_AREA_BOUNDS_BY_TYPE={'ASTRO': [400, None]}, MSI_RESCUE_MAX_AREA_PX=None)\n"
+            "print(c.ANALYSIS_AREA_MAX_BY_SOURCE, c.ANALYSIS_AREA_BOUNDS_BY_TYPE, c.MSI_RESCUE_MAX_AREA_PX,\n"
+            "      c.MAX_CELL_FRACTION_OF_FIELD, c.RESCUE_SECOND_PASS_ENABLED)")
+    assert run_py(code) == ("{'msi_rescue': None, 'cellpose_merged': 1200} {'ASTRO': (400, None)} None "
+                            "0.2 True")
+
+
 def test_worker_processes_inherit_overrides(tmp_path):
     """what a spawned stage 1 / stage 3 worker sees: a fresh import with TANUKI_CONFIG_JSON set"""
     env = {"TANUKI_CONFIG_JSON": json.dumps({"MASTER_DIR": str(tmp_path), "N_CLUSTERS": 9})}
