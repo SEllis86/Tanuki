@@ -1,4 +1,4 @@
-"""Volcano plots from a finished Tanuki run (called by the pipeline at the end of stage 5; VOLCANO_ENABLED).
+"""Volcano plots from a finished Tanuki-MSI run (called by the pipeline at the end of stage 5; VOLCANO_ENABLED).
 
 Two sets:
   1. stimulation within each cell type     STIM vs NO_STIM per cell type (cell types without stim wells skipped)
@@ -413,7 +413,7 @@ def run(key, folder, script=None):
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(prog="python -m tanuki.volcano",
-                                 description="Volcano plots from a finished Tanuki run (writes <run>/volcano/).")
+                                 description="Volcano plots from a finished Tanuki-MSI run (writes <run>/volcano/).")
     ap.add_argument("folder", nargs="+", help="run folder(s): the pipeline's MASTER_DIR")
     ap.add_argument("--preset", default="ipsc", choices=sorted(DATASETS))
     a = ap.parse_args()

@@ -1,4 +1,4 @@
-"""Tanuki: single-cell MALDI-MSI + optical microscopy pipeline for iPSC-derived neurons, astrocytes and
+"""Tanuki-MSI: single-cell MALDI-MSI + optical microscopy pipeline for iPSC-derived neurons, astrocytes and
 microglia. The package is tanuki2026IPSC_phasecorr_reg_v7.py split into modules; see README.md.
 
     tanuki --input_dir RUN_FOLDER          (or: python -m tanuki ...)

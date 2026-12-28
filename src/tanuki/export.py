@@ -1,4 +1,4 @@
-"""Analysis-friendly CSV export of the RAW per-cell data from a finished Tanuki run (called by the pipeline
+"""Analysis-friendly CSV export of the RAW per-cell data from a finished Tanuki-MSI run (called by the pipeline
 at the end of stage 5; RAW_EXPORT_ENABLED).
 
 Writes <run folder>/export/:
@@ -123,7 +123,7 @@ def export(key, folder, script=None):
             feat[f"mean_{g}"] = sub[mz_out].mean().to_numpy()
     feat.to_csv(out / "features.csv", index=False, float_format="%.6g")
 
-    readme = f"""Tanuki raw data export - {key}  ({time.strftime('%Y-%m-%d %H:%M')})
+    readme = f"""Tanuki-MSI raw data export - {key}  ({time.strftime('%Y-%m-%d %H:%M')})
 Source run: {folder}
 Pipeline script: {cfg['script']}
 
@@ -157,7 +157,7 @@ Load in Python:  pd.read_parquet("cells_raw.parquet")      in R:  arrow::read_pa
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(prog="python -m tanuki.export",
-                                 description="Raw per-cell CSV / parquet export of a finished Tanuki run "
+                                 description="Raw per-cell CSV / parquet export of a finished Tanuki-MSI run "
                                              "(writes <run>/export/).")
     ap.add_argument("folder", nargs="+", help="run folder(s): the pipeline's MASTER_DIR")
     ap.add_argument("--preset", default="ipsc", choices=sorted(DATASETS))

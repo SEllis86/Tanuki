@@ -1,8 +1,8 @@
-<img width="300" height="400" alt="Tanuki" src="https://github.com/user-attachments/assets/94f1d7ac-7f63-4cfd-8298-425bb9787b90" />
+<img width="300" height="400" alt="Tanuki-MSI" src="https://github.com/user-attachments/assets/94f1d7ac-7f63-4cfd-8298-425bb9787b90" />
 
-## Tanuki: single-cell MALDI-MSI + optical microscopy pipeline
+## Tanuki-MSI: single-cell MALDI-MSI + optical microscopy pipeline
 
-Tanuki turns paired optical microscopy and MALDI mass spectrometry imaging (imzML) of cultured cells into a
+Tanuki-MSI turns paired optical microscopy and MALDI mass spectrometry imaging (imzML) of cultured cells into a
 single-cell table: one row per segmented cell, with its morphology and its mean intensity at every *m/z* of a
 mass list. It then compares the cells with embeddings, clusterings, a Bonsai tree, mean spectra and
 donor-level volcano plots, and opens an interactive viewer in which every point can be traced back to its cell.
@@ -45,7 +45,7 @@ Without installing, run `python run_tanuki.py ...` from the repository folder in
 
 **Bonsai (optional).** Clone [Bonsai-data-representation](https://github.com/dhdegroot/Bonsai-data-representation)
 into its own environment and set `BONSAI_REPO` (and `BONSAI_PYTHON`, that environment's Python) to run it
-automatically; otherwise Tanuki only writes the Bonsai input folder and a ready-to-run config.
+automatically; otherwise Tanuki-MSI only writes the Bonsai input folder and a ready-to-run config.
 
 ## Input data
 
@@ -178,11 +178,11 @@ The version history of the script is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License & Commercial Use
 
-Tanuki is open-source and freely available under the **GNU Affero General Public License v3.0 (AGPLv3)**.
+Tanuki-MSI is open-source and freely available under the **GNU Affero General Public License v3.0 (AGPLv3)**.
 
 This means you are free to use, modify, and distribute this software for academic, personal, or open-source
 projects, provided that you also release your modified source code under the same AGPLv3 license.
 
 **Commercial Licensing**
-If you represent a commercial entity and wish to use Tanuki in a proprietary, closed-source product or service
+If you represent a commercial entity and wish to use Tanuki-MSI in a proprietary, closed-source product or service
 without the copyleft restrictions of the AGPLv3, please contact the author to negotiate a commercial license.
