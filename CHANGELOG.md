@@ -16,6 +16,13 @@ as written in the script's header. Version 7 is the code in `src/tanuki`.
 - The stage 2 rule string changed: the first run re-merges every well from its stored Cellpose masks and
   runs the second pass where a rescue region is refused; stages 3-5 must run again.
 - Tests for the stage 3 field-fraction cap, the rescue refusal and the new settings.
+- **Corrected after the release (2026-12-29), stage 3:** `branch_points`, `number_trunks` and
+  `number_non_trunk_branches` counted skeleton pixels, so one junction counted several times (on the 48 wells of
+  the GBA run a neuron had 11.2 "branch points" on average, now 2.4). They now count junctions.
+  `total_object_skeleton_length` was the number of skeleton pixels and is now the length along the skeleton (a
+  diagonal step counts sqrt(2)), still in segmentation pixels but no longer a whole number. No other column
+  changes. These four columns therefore differ from the v7 script's. Tables written before this need
+  stage 3 again (`--from-stage 3`), because the DensMAPs with morphology use these columns.
 
 ## 5.0.0 - package (2026-10-29)
 
