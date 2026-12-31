@@ -25,6 +25,43 @@ from .utils import min_area_for_folder, msi_upscale_area, mz_col_name, save_df_p
 # STAGE 3 - POST-CELLPOSE
 # ============================================================
 
+def skeleton_metrics_per_label(skel, body, labels_img):
+    """Branch points, trunks, branch ends and skeleton length of every label.
+
+    skel: one-pixel-wide skeleton in which the skeletons of different labels never touch.
+    body: True where the cell is thick; a branch point there is a trunk (a process leaving the body).
+    Returns four arrays indexed by label (0 = background); the length is in image pixels.
+    """
+    skel = np.asarray(skel) > 0
+    n_labels = int(labels_img.max()) + 1
+    in_window = cv2.filter2D(skel.astype(np.uint8), -1, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT)
+    ends = np.bincount(labels_img[skel & (in_window == 2)], minlength=n_labels)
+
+    # One junction covers several neighbouring skeleton pixels (one to a dozen, depending on its angle), so
+    # the connected groups of junction pixels are counted, not the pixels.
+    junction_px = skel & (in_window > 3)
+    n_groups, groups = cv2.connectedComponents(junction_px.astype(np.uint8), connectivity=8)
+    label_of_group = np.zeros(n_groups, dtype=np.int64)
+    label_of_group[groups[junction_px]] = labels_img[junction_px]
+    on_body = np.zeros(n_groups, dtype=bool)
+    on_body[groups[junction_px & np.asarray(body, dtype=bool)]] = True
+    on_body[0] = False
+    branch_points = np.bincount(label_of_group[1:], minlength=n_labels)
+    trunks = np.bincount(label_of_group[on_body], minlength=n_labels)
+
+    # Length along the skeleton: 1 per straight step and sqrt(2) per diagonal step, so that it does not
+    # depend on the cell's orientation. A diagonal that only cuts a corner is not a step of its own.
+    length = np.zeros(n_labels, dtype=np.float64)
+    nw, ne, sw, se = skel[:-1, :-1], skel[:-1, 1:], skel[1:, :-1], skel[1:, 1:]
+    for step, start_labels, weight in (
+            (skel[:, :-1] & skel[:, 1:], labels_img[:, :-1], 1.0),
+            (skel[:-1, :] & skel[1:, :], labels_img[:-1, :], 1.0),
+            (nw & se & ~ne & ~sw, labels_img[:-1, :-1], np.sqrt(2.0)),
+            (ne & sw & ~nw & ~se, labels_img[:-1, 1:], np.sqrt(2.0))):
+        length += weight * np.bincount(start_labels[step], minlength=n_labels)
+    return branch_points, trunks, ends, length
+
+
 def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cellpose, masses_of_interest,
                                                 min_area_px=MIN_CELL_AREA_PX, native_msi_shape=None,
                                                 max_fraction_of_field=None):
@@ -89,25 +126,14 @@ def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cel
         boundaries = (fg & ~contact_seam).astype(np.uint8)
         skel = skeletonize(boundaries).astype(np.uint8)
 
-        kernel_conv = np.ones((3, 3), dtype=np.uint8)
-        neighbor_count = cv2.filter2D(skel, -1, kernel_conv, borderType=cv2.BORDER_CONSTANT)
-
-        branch_ends_img = (skel > 0) & (neighbor_count == 2)
-        branch_pts_img = (skel > 0) & (neighbor_count > 3)
-
         kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         seed_mask_img = cv2.morphologyEx(boundaries, cv2.MORPH_OPEN, kernel_open).astype(bool)
-        trunks_img = branch_pts_img & seed_mask_img
+        # FIX: branch points and trunks used to be counted in pixels, so one junction counted several times,
+        # and the skeleton length was the number of pixels, 30% shorter for a diagonal cell.
+        branch_pts_per_cell, trunks_per_cell, branch_ends_per_cell, skel_length_per_cell = \
+            skeleton_metrics_per_label(skel, seed_mask_img, labels_img)
 
     flat_labels = labels_img.ravel()
-
-    if USE_MORPHOLOGY_FEATURES:
-        total_skel_per_cell = np.bincount(flat_labels, weights=skel.ravel())
-        branch_ends_per_cell = np.bincount(flat_labels, weights=branch_ends_img.ravel())
-        branch_pts_per_cell = np.bincount(flat_labels, weights=branch_pts_img.ravel())
-        trunks_per_cell = np.bincount(flat_labels, weights=trunks_img.ravel())
-    else:
-        total_skel_per_cell = np.zeros(int(labels_img.max()) + 1, dtype=np.float64)
 
     max_area_px = (float(max_fraction_of_field) * labels_img.size) if max_fraction_of_field else None
     for r in props:
@@ -118,8 +144,6 @@ def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cel
                   f"of the field (limit {max_fraction_of_field:.0%}); not written out.")
             continue
         label_id = r.label
-
-        if label_id >= len(total_skel_per_cell): continue
 
         row = {
             # FIX: mask_id is the true Cellpose ID again, so rows join back to PREMSI_seg.npy.
@@ -142,7 +166,7 @@ def compute_morphology_and_multiple_intensities(masks, cubes_dict, image_for_cel
                 "number_trunks": int(trunks_per_cell[label_id]),
                 "number_non_trunk_branches": int(branch_pts_per_cell[label_id] - trunks_per_cell[label_id]),
                 "number_branch_ends": int(branch_ends_per_cell[label_id]),
-                "total_object_skeleton_length": int(total_skel_per_cell[label_id]),
+                "total_object_skeleton_length": float(skel_length_per_cell[label_id]),
             })
         morph_rows.append(row)
 
