@@ -3,6 +3,12 @@
 Version history of the single-file pipeline `tanuki2026IPSC_phasecorr_reg_v7.py` and its predecessors,
 as written in the script's header. Version 7 is the code in `src/tanuki`.
 
+## Unreleased
+
+- The pipeline is now called **Tanuki-MSI**; the installed package is `tanuki-msi`. The import name (`tanuki`),
+  the `tanuki` command and `TANUKI_CONFIG_JSON` are unchanged, so scripts keep working.
+- An existing install has to be removed first: `pip uninstall tanuki`, then `pip install -e .` again.
+
 ## 7.0.0 - v7 in the package (2026-12-07)
 
 - The changes of the script versions v5.1, v6, v6.1 and v7 (below), ported function by function; every

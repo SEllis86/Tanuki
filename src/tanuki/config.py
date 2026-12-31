@@ -1,4 +1,4 @@
-"""Settings for the Tanuki pipeline: the USER SETTINGS block of tanuki2026IPSC_phasecorr_reg_v7.py,
+"""Settings for the Tanuki-MSI pipeline: the USER SETTINGS block of tanuki2026IPSC_phasecorr_reg_v7.py,
 unchanged except for the paths.
 
 Every setting is an UPPER_CASE name below, with the reasoning behind its default. A run overrides
